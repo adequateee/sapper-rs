@@ -1,6 +1,7 @@
-use eframe::egui::{self, CornerRadius, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Rect, RichText, Stroke};
 
 use crate::anim::AnimState;
+use crate::camera::{BoardCamera, BoardLayout};
 use crate::game::{Board, BoardConfig, GameStatus, Preset, RevealOutcome};
 use crate::scores::PlayerPrefs;
 use crate::theme::Palette;
@@ -16,6 +17,8 @@ pub struct SapperApp {
     board: Board,
     prefs: PlayerPrefs,
     anim: AnimState,
+    camera: BoardCamera,
+    last_canvas_rect: Option<Rect>,
     new_record: bool,
 }
 
@@ -39,6 +42,8 @@ impl SapperApp {
             board,
             prefs,
             anim: AnimState::default(),
+            camera: BoardCamera::default(),
+            last_canvas_rect: None,
             new_record: false,
         }
     }
@@ -60,16 +65,29 @@ impl SapperApp {
 
     fn select_preset(&mut self, preset: Preset) {
         self.preset = preset;
+        self.camera.reset();
         self.restart();
     }
 
-    fn apply_outcome(&mut self, out: RevealOutcome, outer_rect: Rect, board_avail: Vec2, now: f64) {
+    fn zoom_by(&mut self, factor: f32) {
+        if let Some(rect) = self.last_canvas_rect {
+            let center = rect.center();
+            self.camera.zoom_at(center, center, factor);
+            self.camera
+                .clamp_pan(rect, self.board.config.rows, self.board.config.cols);
+        } else {
+            self.camera.zoom =
+                (self.camera.zoom * factor).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+        }
+    }
+
+    fn apply_outcome(&mut self, out: RevealOutcome, layout: &BoardLayout, now: f64) {
         for (pr, pc) in out.revealed_positions {
             let dist = self.board.cell(pr, pc).reveal_distance;
             self.anim.schedule_reveal((pr, pc), now, dist);
         }
         if let Some((mr, mc)) = out.hit_mine {
-            let pos = ui::cell_center(outer_rect, &self.board, mr, mc, board_avail);
+            let pos = layout.cell_rect(mr, mc).center();
             self.anim.spawn_burst(
                 [pos.x, pos.y],
                 36,
@@ -85,7 +103,7 @@ impl SapperApp {
             self.new_record = self
                 .prefs
                 .record_time(self.preset, self.board.elapsed_secs());
-            let c_pos = outer_rect.center();
+            let c_pos = layout.outer_rect.center();
             self.anim.spawn_burst(
                 [c_pos.x, c_pos.y],
                 64,
@@ -111,8 +129,11 @@ impl eframe::App for SapperApp {
         let palette = Palette::for_mode(self.prefs.dark_mode);
         palette.apply_visuals(&ctx);
 
-        let (r_pressed, num_preset, t_pressed, now, dt) = ctx.input(|i| {
-            let preset = if i.key_pressed(egui::Key::Num1) {
+        let typing = ctx.egui_wants_keyboard_input();
+        let (r_pressed, num_preset, t_pressed, zoom_dir, reset_view, now, dt) = ctx.input(|i| {
+            let preset = if typing {
+                None
+            } else if i.key_pressed(egui::Key::Num1) {
                 Some(Preset::Beginner)
             } else if i.key_pressed(egui::Key::Num2) {
                 Some(Preset::Intermediate)
@@ -121,10 +142,25 @@ impl eframe::App for SapperApp {
             } else {
                 None
             };
+            let zoom_dir = if typing {
+                0
+            } else if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                1
+            } else if i.key_pressed(egui::Key::Minus) {
+                -1
+            } else {
+                0
+            };
+            let reset_view = !typing
+                && (i.key_pressed(egui::Key::Num0)
+                    || i.key_pressed(egui::Key::C)
+                    || i.key_pressed(egui::Key::Home));
             (
-                i.key_pressed(egui::Key::R),
+                !typing && i.key_pressed(egui::Key::R),
                 preset,
-                i.key_pressed(egui::Key::T),
+                !typing && i.key_pressed(egui::Key::T),
+                zoom_dir,
+                reset_view,
                 i.time,
                 i.unstable_dt,
             )
@@ -136,6 +172,14 @@ impl eframe::App for SapperApp {
             self.select_preset(preset);
         } else if t_pressed {
             self.prefs.dark_mode = !self.prefs.dark_mode;
+        }
+        if zoom_dir > 0 {
+            self.zoom_by(1.2);
+        } else if zoom_dir < 0 {
+            self.zoom_by(1.0 / 1.2);
+        }
+        if reset_view {
+            self.camera.reset();
         }
 
         self.anim.step(dt);
@@ -163,6 +207,21 @@ impl eframe::App for SapperApp {
                                     }
                                 }
                                 ui.separator();
+                                if ui.button("−").on_hover_text("Уменьшить (−)").clicked() {
+                                    self.zoom_by(1.0 / 1.2);
+                                }
+                                let zoom_pct = (self.camera.zoom * 100.0).round() as i32;
+                                if ui
+                                    .button(format!("{zoom_pct}%"))
+                                    .on_hover_text("Сбросить масштаб и центр (0 / C)")
+                                    .clicked()
+                                {
+                                    self.camera.reset();
+                                }
+                                if ui.button("+").on_hover_text("Увеличить (+)").clicked() {
+                                    self.zoom_by(1.2);
+                                }
+                                ui.separator();
                                 let theme_label = if self.prefs.dark_mode {
                                     "Светлая (T)"
                                 } else {
@@ -186,6 +245,7 @@ impl eframe::App for SapperApp {
                             ui.label("Мины:");
                             ui.add(egui::DragValue::new(&mut self.custom_mines).range(1..=max_m));
                             if ui.button("Применить").clicked() {
+                                self.camera.reset();
                                 self.restart();
                             }
                         });
@@ -249,27 +309,33 @@ impl eframe::App for SapperApp {
 
                     ui.add_space(10.0);
 
-                    let board_avail = ui.available_size();
-                    let (actions, outer_rect) =
-                        ui::draw_board(ui, &self.board, &palette, &self.anim, now);
+                    let (actions, layout, canvas_rect) = ui::draw_board(
+                        ui,
+                        &self.board,
+                        &palette,
+                        &self.anim,
+                        &mut self.camera,
+                        now,
+                    );
+                    self.last_canvas_rect = Some(canvas_rect);
 
                     for action in actions {
                         match action {
                             BoardAction::Reveal(r, c) => {
                                 let out = self.board.reveal(r, c);
-                                self.apply_outcome(out, outer_rect, board_avail, now);
+                                self.apply_outcome(out, &layout, now);
                             }
                             BoardAction::Flag(r, c) => {
                                 self.board.toggle_flag(r, c);
                             }
                             BoardAction::Chord(r, c) => {
                                 let out = self.board.chord(r, c);
-                                self.apply_outcome(out, outer_rect, board_avail, now);
+                                self.apply_outcome(out, &layout, now);
                             }
                         }
                     }
 
-                    ui::draw_particles(ui, &self.anim);
+                    ui::draw_particles(ui, canvas_rect, &self.anim);
                 });
             });
 

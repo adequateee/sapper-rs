@@ -2,6 +2,7 @@
 
 mod anim;
 mod app;
+mod camera;
 mod game;
 mod scores;
 mod theme;

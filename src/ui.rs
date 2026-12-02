@@ -1,14 +1,12 @@
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Painter, PointerButton, Pos2, Rect, Sense, Shape,
-    Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, PointerButton, Pos2, Rect,
+    Sense, Shape, Stroke, StrokeKind, Vec2,
 };
 
 use crate::anim::AnimState;
+use crate::camera::{BoardCamera, BoardLayout};
 use crate::game::{Board, CellState, GameStatus};
 use crate::theme::Palette;
-
-const CELL_GAP: f32 = 3.0;
-const BOARD_PAD: f32 = 14.0;
 
 pub enum BoardAction {
     Reveal(usize, usize),
@@ -16,67 +14,81 @@ pub enum BoardAction {
     Chord(usize, usize),
 }
 
-fn compute_cell_size(avail: Vec2, rows: usize, cols: usize) -> f32 {
-    let rows_f = rows as f32;
-    let cols_f = cols as f32;
-    let max_cell_w = ((avail.x - BOARD_PAD * 2.0) - CELL_GAP * (cols_f - 1.0)) / cols_f;
-    let max_cell_h = ((avail.y - BOARD_PAD * 2.0) - CELL_GAP * (rows_f - 1.0)) / rows_f;
-    max_cell_w.min(max_cell_h).clamp(14.0, 44.0)
-}
-
 pub fn draw_board(
     ui: &mut egui::Ui,
     board: &Board,
     palette: &Palette,
     anim: &AnimState,
+    camera: &mut BoardCamera,
     now: f64,
-) -> (Vec<BoardAction>, Rect) {
+) -> (Vec<BoardAction>, BoardLayout, Rect) {
     let mut actions = Vec::new();
     let rows = board.config.rows;
     let cols = board.config.cols;
 
-    let avail = ui.available_size();
-    let cell_size = compute_cell_size(avail, rows, cols);
+    let canvas_rect = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
 
-    let grid_w = cols as f32 * cell_size + (cols as f32 - 1.0) * CELL_GAP;
-    let grid_h = rows as f32 * cell_size + (rows as f32 - 1.0) * CELL_GAP;
-    let frame_size = Vec2::new(grid_w + BOARD_PAD * 2.0, grid_h + BOARD_PAD * 2.0);
+    if resp.hovered() {
+        let (scroll_y, zoom_delta, hover_pos) = ui
+            .ctx()
+            .input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
+        let anchor = hover_pos.unwrap_or(canvas_rect.center());
+        if (zoom_delta - 1.0).abs() > 1e-4 {
+            camera.zoom_at(canvas_rect.center(), anchor, zoom_delta);
+        } else if scroll_y.abs() > 0.1 {
+            let factor = (scroll_y * 0.0022).exp().clamp(0.75, 1.33);
+            camera.zoom_at(canvas_rect.center(), anchor, factor);
+        }
+    }
 
-    let (outer_rect, _) = ui.allocate_exact_size(frame_size, Sense::hover());
-    let painter = ui.painter_at(outer_rect);
+    let is_panning =
+        resp.dragged_by(PointerButton::Primary) || resp.dragged_by(PointerButton::Middle);
+    if is_panning {
+        camera.pan += resp.drag_delta();
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+
+    camera.clamp_pan(canvas_rect, rows, cols);
+    let layout = camera.layout(canvas_rect, rows, cols);
+    let painter = ui.painter_at(canvas_rect);
 
     let frame_stroke = if board.status == GameStatus::Won {
-        Stroke::new(2.0, palette.win_glow)
+        Stroke::new(2.0 * camera.zoom.sqrt(), palette.win_glow)
     } else {
         Stroke::new(1.0, palette.cell_border)
     };
     painter.rect(
-        outer_rect,
-        CornerRadius::same(14),
+        layout.outer_rect,
+        CornerRadius::same((14.0 * camera.zoom.clamp(0.7, 1.8)) as u8),
         palette.board_frame,
         frame_stroke,
         StrokeKind::Inside,
     );
 
-    let origin = outer_rect.min + Vec2::splat(BOARD_PAD);
-    let corner = CornerRadius::same(((cell_size * 0.18) as u8).clamp(3, 8));
+    let hover_cell = ui
+        .ctx()
+        .pointer_hover_pos()
+        .filter(|p| canvas_rect.contains(*p))
+        .and_then(|p| layout.hit_test(p));
+    let primary_down = ui.ctx().input(|i| i.pointer.primary_down()) && !is_panning;
+
+    let corner = CornerRadius::same(((layout.cell_size * 0.18) as u8).clamp(2, 12));
 
     for r in 0..rows {
         for c in 0..cols {
-            let min = origin
-                + Vec2::new(
-                    c as f32 * (cell_size + CELL_GAP),
-                    r as f32 * (cell_size + CELL_GAP),
-                );
-            let rect = Rect::from_min_size(min, Vec2::splat(cell_size));
-            let resp = ui.interact(rect, ui.scope_id().with(("cell", r, c)), Sense::click());
+            let rect = layout.cell_rect(r, c);
+            if !rect.intersects(canvas_rect) {
+                continue;
+            }
 
+            let is_hovered = hover_cell == Some((r, c));
             let cell = board.cell(r, c);
             match cell.state {
                 CellState::Hidden | CellState::Flagged => {
-                    let fill = if resp.is_pointer_button_down_on() {
+                    let fill = if is_hovered && primary_down {
                         palette.cell_hidden_pressed
-                    } else if resp.hovered() {
+                    } else if is_hovered {
                         palette.cell_hidden_hover
                     } else {
                         palette.cell_hidden
@@ -84,17 +96,18 @@ pub fn draw_board(
 
                     painter.rect_filled(rect, corner, fill);
                     let inner = rect.shrink(1.0);
+                    let bevel_inset = (layout.cell_size * 0.12).clamp(2.0, 5.0);
                     painter.line_segment(
                         [
-                            inner.left_top() + Vec2::new(3.0, 0.5),
-                            inner.right_top() + Vec2::new(-3.0, 0.5),
+                            inner.left_top() + Vec2::new(bevel_inset, 0.5),
+                            inner.right_top() + Vec2::new(-bevel_inset, 0.5),
                         ],
                         Stroke::new(1.2, palette.cell_highlight),
                     );
                     painter.line_segment(
                         [
-                            inner.left_bottom() + Vec2::new(3.0, -0.5),
-                            inner.right_bottom() + Vec2::new(-3.0, -0.5),
+                            inner.left_bottom() + Vec2::new(bevel_inset, -0.5),
+                            inner.right_bottom() + Vec2::new(-bevel_inset, -0.5),
                         ],
                         Stroke::new(1.5, palette.cell_shadow),
                     );
@@ -142,52 +155,41 @@ pub fn draw_board(
                             anim_rect.center(),
                             Align2::CENTER_CENTER,
                             cell.adjacent_mines.to_string(),
-                            FontId::proportional(cell_size * 0.56),
+                            FontId::proportional(layout.cell_size * 0.56),
                             num_color,
                         );
                     }
                 }
             }
-
-            if resp.clicked() {
-                match cell.state {
-                    CellState::Hidden => actions.push(BoardAction::Reveal(r, c)),
-                    CellState::Revealed if cell.adjacent_mines > 0 => {
-                        actions.push(BoardAction::Chord(r, c));
-                    }
-                    _ => {}
-                }
-            } else if resp.secondary_clicked() {
-                if matches!(cell.state, CellState::Hidden | CellState::Flagged) {
-                    actions.push(BoardAction::Flag(r, c));
-                }
-            } else if resp.clicked_by(PointerButton::Middle) && cell.state == CellState::Revealed {
-                actions.push(BoardAction::Chord(r, c));
-            }
         }
     }
 
-    (actions, outer_rect)
+    if let Some(pos) = resp.interact_pointer_pos()
+        && let Some((r, c)) = layout.hit_test(pos)
+    {
+        let cell = board.cell(r, c);
+        if resp.clicked() {
+            match cell.state {
+                CellState::Hidden => actions.push(BoardAction::Reveal(r, c)),
+                CellState::Revealed if cell.adjacent_mines > 0 => {
+                    actions.push(BoardAction::Chord(r, c));
+                }
+                _ => {}
+            }
+        } else if resp.secondary_clicked() {
+            if matches!(cell.state, CellState::Hidden | CellState::Flagged) {
+                actions.push(BoardAction::Flag(r, c));
+            }
+        } else if resp.clicked_by(PointerButton::Middle) && cell.state == CellState::Revealed {
+            actions.push(BoardAction::Chord(r, c));
+        }
+    }
+
+    (actions, layout, canvas_rect)
 }
 
-pub fn cell_center(
-    outer_rect: Rect,
-    board: &Board,
-    r: usize,
-    c: usize,
-    avail_size: Vec2,
-) -> Pos2 {
-    let cell_size = compute_cell_size(avail_size, board.config.rows, board.config.cols);
-    outer_rect.min
-        + Vec2::splat(BOARD_PAD)
-        + Vec2::new(
-            c as f32 * (cell_size + CELL_GAP) + cell_size * 0.5,
-            r as f32 * (cell_size + CELL_GAP) + cell_size * 0.5,
-        )
-}
-
-pub fn draw_particles(ui: &egui::Ui, anim: &AnimState) {
-    let painter = ui.painter();
+pub fn draw_particles(ui: &egui::Ui, canvas_rect: Rect, anim: &AnimState) {
+    let painter = ui.painter_at(canvas_rect);
     for p in &anim.particles {
         let alpha = (p.life / p.max_life).clamp(0.0, 1.0);
         let c = Color32::from_rgba_unmultiplied(
