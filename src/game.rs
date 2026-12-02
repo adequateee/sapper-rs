@@ -308,6 +308,61 @@ impl Board {
         false
     }
 
+    pub fn toggle_flag(&mut self, r: usize, c: usize) -> bool {
+        if r >= self.config.rows || c >= self.config.cols {
+            return false;
+        }
+        if matches!(self.status, GameStatus::Won | GameStatus::Lost) {
+            return false;
+        }
+        let idx = self.idx(r, c);
+        match self.cells[idx].state {
+            CellState::Hidden => {
+                self.cells[idx].state = CellState::Flagged;
+                self.flags_placed += 1;
+                true
+            }
+            CellState::Flagged => {
+                self.cells[idx].state = CellState::Hidden;
+                self.flags_placed = self.flags_placed.saturating_sub(1);
+                true
+            }
+            CellState::Revealed => false,
+        }
+    }
+
+    pub fn chord(&mut self, r: usize, c: usize) -> RevealOutcome {
+        self.chord_at(r, c, Instant::now())
+    }
+
+    pub fn chord_at(&mut self, r: usize, c: usize, now: Instant) -> RevealOutcome {
+        if r >= self.config.rows || c >= self.config.cols || self.status != GameStatus::Playing {
+            return RevealOutcome::no_change();
+        }
+        let cell = *self.cell(r, c);
+        if cell.state != CellState::Revealed || cell.adjacent_mines == 0 {
+            return RevealOutcome::no_change();
+        }
+
+        let neighbors = self.neighbors(r, c);
+        let flagged = neighbors
+            .iter()
+            .filter(|&&(nr, nc)| self.cell(nr, nc).state == CellState::Flagged)
+            .count();
+        if flagged != cell.adjacent_mines as usize {
+            return RevealOutcome::no_change();
+        }
+
+        let targets: Vec<(usize, usize)> = neighbors
+            .into_iter()
+            .filter(|&(nr, nc)| self.cell(nr, nc).state == CellState::Hidden)
+            .collect();
+        if targets.is_empty() {
+            return RevealOutcome::no_change();
+        }
+        self.flood_reveal_from(&targets, now)
+    }
+
     pub fn mines_remaining(&self) -> isize {
         self.config.mines as isize - self.flags_placed as isize
     }
@@ -330,6 +385,34 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn board_with_mines(rows: usize, cols: usize, mines: &[(usize, usize)]) -> Board {
+        let cfg = BoardConfig {
+            rows,
+            cols,
+            mines: mines.len(),
+        };
+        let mut board = Board::new(cfg);
+        board.status = GameStatus::Playing;
+        board.start_time = Some(Instant::now());
+        for &(mr, mc) in mines {
+            let idx = board.idx(mr, mc);
+            board.cells[idx].has_mine = true;
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = board.idx(r, c);
+                if !board.cells[idx].has_mine {
+                    board.cells[idx].adjacent_mines = board
+                        .neighbors(r, c)
+                        .into_iter()
+                        .filter(|&(nr, nc)| board.cell(nr, nc).has_mine)
+                        .count() as u8;
+                }
+            }
+        }
+        board
+    }
 
     #[test]
     fn first_click_never_hits_mine_and_keeps_3x3_safe_zone() {
@@ -356,5 +439,62 @@ mod tests {
 
         let total_mines = board.cells.iter().filter(|c| c.has_mine).count();
         assert_eq!(total_mines, cfg.mines);
+    }
+
+    #[test]
+    fn flagging_prevents_reveal_and_updates_counter() {
+        let mut board = board_with_mines(5, 5, &[(0, 0)]);
+        assert_eq!(board.mines_remaining(), 1);
+        assert!(board.toggle_flag(0, 0));
+        assert_eq!(board.cell(0, 0).state, CellState::Flagged);
+        assert_eq!(board.mines_remaining(), 0);
+
+        let outcome = board.reveal(0, 0);
+        assert!(!outcome.changed);
+
+        assert!(board.toggle_flag(0, 0));
+        assert_eq!(board.cell(0, 0).state, CellState::Hidden);
+        assert_eq!(board.mines_remaining(), 1);
+    }
+
+    #[test]
+    fn chord_opens_neighbors_when_flag_count_matches() {
+        let mut board = board_with_mines(3, 3, &[(0, 0)]);
+        board.reveal(1, 1);
+        assert_eq!(board.cell(1, 1).adjacent_mines, 1);
+        board.toggle_flag(0, 0);
+
+        let outcome = board.chord(1, 1);
+        assert!(outcome.changed);
+        assert!(outcome.hit_mine.is_none());
+        assert!(outcome.won);
+        assert_eq!(board.status, GameStatus::Won);
+    }
+
+    #[test]
+    fn wrong_flag_chord_triggers_loss_and_records_explosion() {
+        let mut board = board_with_mines(3, 3, &[(0, 0)]);
+        board.reveal(1, 1);
+        board.toggle_flag(0, 1);
+
+        let outcome = board.chord(1, 1);
+        assert!(outcome.changed);
+        assert_eq!(outcome.hit_mine, Some((0, 0)));
+        assert_eq!(board.status, GameStatus::Lost);
+        assert_eq!(board.exploded_at, Some((0, 0)));
+    }
+
+    #[test]
+    fn timer_freezes_after_win() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut board = board_with_mines(2, 2, &[(0, 0)]);
+        board.start_time = Some(t0);
+
+        board.reveal_with_seed(0, 1, 1, t0 + Duration::from_secs(2));
+        board.reveal_with_seed(1, 0, 1, t0 + Duration::from_secs(4));
+        let out = board.reveal_with_seed(1, 1, 1, t0 + Duration::from_secs(5));
+        assert!(out.won);
+        assert!((board.elapsed_secs_at(t0 + Duration::from_secs(99)) - 5.0).abs() < 0.01);
     }
 }
